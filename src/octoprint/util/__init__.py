@@ -27,7 +27,7 @@ from collections.abc import Iterable, MutableMapping, Set
 from functools import wraps
 from glob import escape as glob_escape  # noqa: F401
 from time import monotonic as monotonic_time  # noqa: F401
-from typing import IO, Optional, Union
+from typing import IO, Any, Optional, Union
 
 from frozendict import frozendict
 
@@ -97,7 +97,7 @@ def to_unicode(
         return s_or_u
 
 
-def sortable_value(value, default_value=""):
+def sortable_value(value, default_value: Any = ""):
     if value is None:
         return default_value
     return value

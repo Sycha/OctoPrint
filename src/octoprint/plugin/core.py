@@ -33,7 +33,11 @@ import string
 import sys
 import threading
 from collections import OrderedDict, defaultdict, namedtuple
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from importlib.machinery import ModuleSpec
 from os import scandir
+from types import ModuleType
+from typing import Any, Optional, TypeAlias, TypeVar, Union, cast, overload
 
 from packaging.specifiers import SpecifierSet
 
@@ -44,7 +48,7 @@ SUFFIXES = importlib.machinery.SOURCE_SUFFIXES + importlib.machinery.BYTECODE_SU
 
 
 # noinspection PyDeprecation
-def _find_spec(module_name, name=None, path=None):
+def _find_spec(module_name, name=None, path=None) -> Optional[ModuleSpec]:
     if path is not None:
         if name is None:
             name = module_name
@@ -64,7 +68,7 @@ def _find_spec(module_name, name=None, path=None):
 
 
 # noinspection PyDeprecation
-def _load_module(spec):
+def _load_module(spec) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     if spec.name not in sys.modules:
         sys.modules[spec.name] = module
@@ -72,8 +76,12 @@ def _load_module(spec):
     return sys.modules[spec.name]
 
 
-def parse_plugin_metadata(path):
-    result = {}
+PluginMetaDataValue: TypeAlias = Union[str, bool, Callable[[], bool], Callable[..., Any]]
+PluginMetaData: TypeAlias = Mapping[str, PluginMetaDataValue]
+
+
+def parse_plugin_metadata(path) -> PluginMetaData:
+    result: MutableMapping[str, PluginMetaDataValue] = {}
     logger = logging.getLogger(__name__)
 
     if not path:
@@ -97,29 +105,33 @@ def parse_plugin_metadata(path):
         with open(path, "rb") as f:
             root = ast.parse(f.read(), filename=path)
 
-        assignments = list(
-            filter(lambda x: isinstance(x, ast.Assign) and x.targets, root.body)
+        assignments = cast(
+            list[ast.Assign],
+            list(filter(lambda x: isinstance(x, ast.Assign) and x.targets, root.body)),
         )
-        function_defs = list(
-            filter(lambda x: isinstance(x, ast.FunctionDef) and x.name, root.body)
+        function_defs = cast(
+            list[ast.FunctionDef],
+            list(filter(lambda x: isinstance(x, ast.FunctionDef) and x.name, root.body)),
         )
-        all_relevant = assignments + function_defs
+        all_relevant: list[Union[ast.Assign, ast.FunctionDef]] = (
+            assignments + function_defs
+        )
 
         def extract_target_ids(node):
             return [x.id for x in filter(lambda x: isinstance(x, ast.Name), node.targets)]
 
-        def extract_value(node):
+        def extract_value(node: ast.expr) -> Optional[str]:
             if isinstance(node, ast.Constant):
-                return node.value
+                return cast(str, node.value)
 
             elif (
                 isinstance(node, ast.Call)
                 and hasattr(node, "func")
-                and node.func.id == "gettext"
+                and cast(ast.Name, cast(ast.Call, node).func).id == "gettext"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
             ):
-                return node.args[0].value
+                return cast(str, node.args[0].value)
 
             return None
 
@@ -162,8 +174,8 @@ def parse_plugin_metadata(path):
 
                     break
 
-        for a in reversed(all_relevant):
-            targets = extract_names(a)
+        for r in reversed(all_relevant):
+            targets = extract_names(r)
             if any(x in targets for x in ControlProperties.all()):
                 result["has_control_properties"] = True
                 break
@@ -253,7 +265,7 @@ class ControlProperties:
 
 
 _EntryPointOrigin = namedtuple(
-    "EntryPointOrigin", "type, entry_point, module_name, package_name, package_version"
+    "_EntryPointOrigin", "type, entry_point, module_name, package_name, package_version"
 )
 
 
@@ -283,7 +295,7 @@ class EntryPointOrigin(_EntryPointOrigin):
     """
 
 
-_FolderOrigin = namedtuple("FolderOrigin", "type, folder")
+_FolderOrigin = namedtuple("_FolderOrigin", "type, folder")
 
 
 class FolderOrigin(_FolderOrigin):
@@ -300,7 +312,7 @@ class FolderOrigin(_FolderOrigin):
     """
 
 
-_ModuleOrigin = namedtuple("ModuleOrigin", "type, module_name, folder")
+_ModuleOrigin = namedtuple("_ModuleOrigin", "type, module_name, folder")
 
 
 class ModuleOrigin(_ModuleOrigin):
@@ -322,6 +334,24 @@ class ModuleOrigin(_ModuleOrigin):
 
 
 class PluginInfo:
+    key: str
+    location: Optional[str]
+    instance: Optional[ModuleType]
+    origin: Optional[Union[ModuleOrigin, FolderOrigin, EntryPointOrigin]]
+    enabled: bool
+    blocklisted: bool
+    forced_disabled: bool
+    incompatible: bool
+    bundled: bool
+    loaded: bool
+    managable: bool
+    needs_restart: bool
+    invalid_syntax: bool
+    flags: list  # TODO: BWS find the internal type
+
+    _cached_parsed_metadata: Optional[PluginMetaData]
+    _name: Optional[str]
+
     """
     The :class:`PluginInfo` class wraps all available information about a registered plugin.
 
@@ -346,16 +376,16 @@ class PluginInfo:
     def __init__(
         self,
         key,
-        location,
-        instance,
-        name=None,
-        version=None,
-        description=None,
-        author=None,
-        url=None,
-        license=None,
-        parsed_metadata=None,
-    ):
+        location: Optional[str] = None,
+        instance: Optional[ModuleType] = None,
+        name: Optional[str] = None,
+        version: Optional[str] = None,
+        description: Optional[str] = None,
+        author: Optional[str] = None,
+        url: Optional[str] = None,
+        license: Optional[str] = None,
+        parsed_metadata: Optional[PluginMetaData] = None,
+    ) -> None:
         self.key = key
         self.location = location
         self.instance = instance
@@ -538,7 +568,7 @@ class PluginInfo:
             return None
 
     @property
-    def name(self):
+    def name(self) -> str:
         """
         Human readable name of the plugin. Will be taken from name attribute of the plugin module if available,
         otherwise from the ``name`` supplied during construction with a fallback to ``key``.
@@ -553,7 +583,7 @@ class PluginInfo:
         )
 
     @property
-    def description(self):
+    def description(self) -> Optional[str]:
         """
         Description of the plugin. Will be taken from the description attribute of the plugin module as defined in
         :attr:`attr_description` if available, otherwise from the ``description`` supplied during construction.
@@ -569,7 +599,7 @@ class PluginInfo:
         )
 
     @property
-    def disabling_discouraged(self):
+    def disabling_discouraged(self) -> Optional[Union[bool, str]]:
         """
         Reason why disabling of this plugin is discouraged. Only evaluated for bundled plugins! Will be taken from
         the disabling_discouraged attribute of the plugin module as defined in :attr:`attr_disabling_discouraged` if
@@ -587,7 +617,7 @@ class PluginInfo:
         )
 
     @property
-    def version(self):
+    def version(self) -> Optional[str]:
         """
         Version of the plugin. Will be taken from the version attribute of the plugin module as defined in
         :attr:`attr_version` if available, otherwise from the ``version`` supplied during construction. May be None.
@@ -606,7 +636,7 @@ class PluginInfo:
         )
 
     @property
-    def author(self):
+    def author(self) -> Optional[str]:
         """
         Author of the plugin. Will be taken from the author attribute of the plugin module as defined in
         :attr:`attr_author` if available, otherwise from the ``author`` supplied during construction. May be None.
@@ -619,7 +649,7 @@ class PluginInfo:
         )
 
     @property
-    def url(self):
+    def url(self) -> Optional[str]:
         """
         Website URL for the plugin. Will be taken from the url attribute of the plugin module as defined in
         :attr:`attr_url` if available, otherwise from the ``url`` supplied during construction. May be None.
@@ -632,7 +662,7 @@ class PluginInfo:
         )
 
     @property
-    def license(self):
+    def license(self) -> Optional[str]:
         """
         License of the plugin. Will be taken from the license attribute of the plugin module as defined in
         :attr:`attr_license` if available, otherwise from the ``license`` supplied during construction. May be None.
@@ -645,7 +675,7 @@ class PluginInfo:
         )
 
     @property
-    def privacypolicy(self):
+    def privacypolicy(self) -> Optional[str]:
         """
         Privacy Policy URL of the plugin. Will be taken from the privacy policy attribute of the plugin module
         as defined in :attr:`attr_privacypolicy` if available. May be None.
@@ -658,7 +688,7 @@ class PluginInfo:
         )
 
     @property
-    def pythoncompat(self):
+    def pythoncompat(self) -> str:
         """
         Python compatibility string of the plugin module as defined in :attr:`attr_pythoncompat` if available, otherwise
         defaults to ``>=2.7,<3``.
@@ -683,7 +713,7 @@ class PluginInfo:
         )
 
     @property
-    def hooks(self):
+    def hooks(self) -> dict[str, Callable]:
         """
         Hooks provided by the plugin. Will be taken from the hooks attribute of the plugin module as defined in
         :attr:`attr_hooks` if available, otherwise an empty dictionary is returned.
@@ -691,10 +721,15 @@ class PluginInfo:
         Returns:
             dict: Hooks provided by the plugin.
         """
-        return self._get_instance_attribute(ControlProperties.attr_hooks, default={})
+        return cast(
+            dict[str, Callable],
+            self._get_instance_attribute(
+                ControlProperties.attr_hooks, default=dict[str, Callable]()
+            ),
+        )
 
     @property
-    def implementation(self):
+    def implementation(self) -> Optional[object]:
         """
         Implementation provided by the plugin. Will be taken from the implementation attribute of the plugin module
         as defined in :attr:`attr_implementation` if available, otherwise None is returned.
@@ -718,7 +753,7 @@ class PluginInfo:
         return self._get_instance_attribute(ControlProperties.attr_helpers, default={})
 
     @property
-    def check(self):
+    def check(self) -> Callable[[], bool]:
         """
         Method for pre-load check of plugin. Will be taken from the check attribute of the plugin module as defined in
         :attr:`attr_check` if available, otherwise a lambda always returning True is returned.
@@ -732,7 +767,7 @@ class PluginInfo:
         )
 
     @property
-    def load(self):
+    def load(self) -> Callable[[], bool]:
         """
         Method for loading the plugin module. Will be taken from the load attribute of the plugin module as defined
         in :attr:`attr_load` if available, otherwise a no-operation lambda will be returned.
@@ -745,7 +780,7 @@ class PluginInfo:
         )
 
     @property
-    def unload(self):
+    def unload(self) -> Callable[[], bool]:
         """
         Method for unloading the plugin module. Will be taken from the unload attribute of the plugin module as defined
         in :attr:`attr_unload` if available, otherwise a no-operation lambda will be returned.
@@ -758,7 +793,7 @@ class PluginInfo:
         )
 
     @property
-    def enable(self):
+    def enable(self) -> Callable[[], bool]:
         """
         Method for enabling the plugin module. Will be taken from the enable attribute of the plugin module as defined
         in :attr:`attr_enable` if available, otherwise a no-operation lambda will be returned.
@@ -771,7 +806,7 @@ class PluginInfo:
         )
 
     @property
-    def disable(self):
+    def disable(self) -> Callable[[], bool]:
         """
         Method for disabling the plugin module. Will be taken from the disable attribute of the plugin module as defined
         in :attr:`attr_disable` if available, otherwise a no-operation lambda will be returned.
@@ -783,9 +818,57 @@ class PluginInfo:
             ControlProperties.attr_disable, default=lambda: True
         )
 
+    T = TypeVar("T", bound=PluginMetaDataValue)
+
+    @overload
     def _get_instance_attribute(
-        self, attr, default=None, defaults=None, incl_metadata=False
-    ):
+        self, attr: str, *, default: T, defaults: None = None, incl_metadata: bool = False
+    ) -> T: ...
+
+    @overload
+    def _get_instance_attribute(
+        self,
+        attr: str,
+        *,
+        default: Optional[T] = None,
+        defaults: None = None,
+        incl_metadata: bool = False,
+    ) -> Optional[T]: ...
+
+    @overload
+    def _get_instance_attribute(
+        self, attr: str, *, default: Mapping[str, T], incl_metadata: bool = False
+    ) -> Mapping[str, T]: ...
+
+    @overload
+    def _get_instance_attribute(
+        self, attr: str, *, defaults: Iterable[Optional[str]], incl_metadata: bool = False
+    ) -> str: ...
+
+    @overload
+    def _get_instance_attribute(
+        self,
+        attr: str,
+        *,
+        defaults: Iterable[Union[T, Callable[[], T], Optional[T]]],
+        incl_metadata: bool = False,
+    ) -> T: ...
+
+    # def _get_instance_attribute(
+    #     self,
+    #     attr: str,
+    #     *,
+    #     default: Optional[T] = None,
+    #     defaults: Optional[Iterable[Union[Callable[[], T], T, Optional[T]]]] = None,
+    #     incl_metadata=False,
+    def _get_instance_attribute(
+        self,
+        attr: str,
+        *,
+        default: Any = None,
+        defaults: Optional[Iterable[Union[Callable[[], Any], Any]]] = None,
+        incl_metadata: bool = False,
+    ) -> Any:
         if self.instance is None or not hasattr(self.instance, attr):
             if incl_metadata and attr in self.parsed_metadata:
                 return self.parsed_metadata[attr]
@@ -802,8 +885,11 @@ class PluginInfo:
         return getattr(self.instance, attr)
 
     @property
-    def parsed_metadata(self):
+    def parsed_metadata(self) -> PluginMetaData:
         """The plugin metadata parsed from the plugin's AST."""
+        if self._cached_parsed_metadata is None:
+            raise ValueError("Parsed metadata not available")
+
         return self._cached_parsed_metadata
 
     @property
@@ -817,7 +903,7 @@ class PluginInfo:
         """
         return self.parsed_metadata.get("has_control_properties", False)
 
-    def _parse_metadata(self):
+    def _parse_metadata(self) -> PluginMetaData:
         try:
             return parse_plugin_metadata(self.location)
         except SyntaxError:
@@ -825,8 +911,8 @@ class PluginInfo:
             self.invalid_syntax = True
             return {}
 
-    @deprecated("blacklisted is deprecated in favor of blocklisted", since="2.0.0")
     @property
+    @deprecated("blacklisted is deprecated in favor of blocklisted", since="2.0.0")
     def blacklisted(self):
         return self.blocklisted
 
@@ -1116,6 +1202,7 @@ class PluginManager:
 
         for group in groups:
             for dist in meta.distributions():
+                entry_points = []
                 try:
                     # to protect against some issues in installed packages that make iteration over entry points
                     # fall on its face - e.g. https://groups.google.com/forum/#!msg/octoprint/DyXdqhR0U7c/kKMUsMmIBgAJ
@@ -1173,12 +1260,14 @@ class PluginManager:
                         if "Home-page" in metadata:
                             kwargs["url"] = metadata["Home-page"]
                         elif "Project-URL" in metadata:
-                            for entry in metadata.get_all("Project-URL"):
-                                label, url = map(str.strip, entry.split(",", 1))
-                                label = normalize_project_url_label(label)
-                                if label == "homepage":
-                                    kwargs["url"] = url
-                                    break
+                            project_url_metadata = metadata.get_all("Project-URL")
+                            if project_url_metadata is not None:
+                                for entry in project_url_metadata:
+                                    label, url = map(str.strip, entry.split(",", 1))
+                                    label = normalize_project_url_label(label)
+                                    if label == "homepage":
+                                        kwargs["url"] = url
+                                        break
 
                         plugin = self._import_plugin_from_module(key, **kwargs)
                         if plugin:
@@ -1192,14 +1281,20 @@ class PluginManager:
                             # installed in that virtual env - the virtual env's pip will not
                             # allow us to uninstall stuff that is installed outside
                             # of the virtual env, so this check is necessary
-                            plugin.managable = os.access(plugin.location, os.W_OK) and (
-                                not self._python_virtual_env
-                                or is_sub_path_of(plugin.location, self._python_prefix)
-                                or is_editable_install(
-                                    self._python_install_dir,
-                                    package_name,
-                                    module_name,
-                                    plugin.location,
+                            plugin.managable = (
+                                plugin.location is not None
+                                and os.access(plugin.location, os.W_OK)
+                                and (
+                                    not self._python_virtual_env
+                                    or is_sub_path_of(
+                                        plugin.location, self._python_prefix
+                                    )
+                                    or is_editable_install(
+                                        self._python_install_dir,
+                                        package_name,
+                                        module_name,
+                                        plugin.location,
+                                    )
                                 )
                             )
 
@@ -1237,12 +1332,15 @@ class PluginManager:
                 spec = _find_spec(module_name)
             else:
                 return None
+
+            if spec is None:
+                return None
         except Exception:
             self.logger.exception(f"Could not locate plugin {key}")
             return None
 
         location = spec.origin
-        if os.path.basename(location).startswith("__init__."):
+        if location and os.path.basename(location).startswith("__init__."):
             location = os.path.dirname(location)
 
         # Create a simple dummy entry first ...
@@ -1312,7 +1410,7 @@ class PluginManager:
         key,
         spec,
         name=None,
-        location=None,
+        location: Optional[str] = None,
         version=None,
         summary=None,
         author=None,
@@ -2355,7 +2453,7 @@ class PluginManager:
             )
 
 
-def is_sub_path_of(path, parent):
+def is_sub_path_of(path: str, parent: str) -> bool:
     """
     Tests if `path` is a sub path (or identical) to `path`.
 
