@@ -23,11 +23,11 @@ import time
 import traceback
 import warnings
 import zlib
-from collections.abc import Iterable, MutableMapping, Set
+from collections.abc import Callable, Iterable, MutableMapping, Set
 from functools import wraps
 from glob import escape as glob_escape  # noqa: F401
 from time import monotonic as monotonic_time  # noqa: F401
-from typing import IO, Any, Optional, Union
+from typing import IO, Any, Optional, ParamSpec, Protocol, TypeVar, Union
 
 from frozendict import frozendict
 
@@ -150,13 +150,34 @@ def pp(value):
         return repr(value)
 
 
-def warning_decorator_factory(warning_type):
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+class WarningDecorator(Protocol):
+    def __call__(
+        self,
+        message: str,
+        stacklevel: int = 1,
+        since: Optional[str] = None,
+        includedoc: Optional[str] = None,
+        extenddoc: bool = False,
+    ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
+
+
+def warning_decorator_factory(
+    warning_type: type[Warning],
+) -> WarningDecorator:
     def specific_warning(
-        message, stacklevel=1, since=None, includedoc=None, extenddoc=False
-    ):
-        def decorator(func):
+        message: str,
+        stacklevel: int = 1,
+        since: Optional[str] = None,
+        includedoc: Optional[str] = None,
+        extenddoc: bool = False,
+    ) -> Callable[[Callable[P, R]], Callable[P, R]]:
+        def decorator(func: Callable[P, R]) -> Callable[P, R]:
             @wraps(func)
-            def func_wrapper(*args, **kwargs):
+            def func_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
                 # we need to increment the stacklevel by one because otherwise we'll get the location of our
                 # func_wrapper in the log, instead of our caller (which is the real caller of the wrapped function)
                 warnings.warn(message, warning_type, stacklevel=stacklevel + 1)
