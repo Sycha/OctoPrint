@@ -33,14 +33,32 @@ import string
 import sys
 import threading
 from collections import OrderedDict, defaultdict, namedtuple
-from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Callable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from importlib.machinery import ModuleSpec
 from os import scandir
 from types import ModuleType
-from typing import Any, Optional, TypeAlias, TypeVar, Union, cast, overload
+from typing import (
+    Any,
+    Literal,
+    Optional,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    Union,
+    cast,
+    overload,
+)
 
 from packaging.specifiers import SpecifierSet
 
+from octoprint.access.permissions import OctoPrintPermission
 from octoprint.util import deprecated, sv, time_this, to_unicode
 from octoprint.util.version import get_python_version_string, is_python_compatible
 
@@ -342,6 +360,9 @@ class ModuleOrigin(_ModuleOrigin):
     """
 
 
+PluginValidator: TypeAlias = Callable[[str, "PluginInfo"], bool]
+
+
 class PluginInfo:
     key: str
     location: Optional[str]
@@ -366,6 +387,9 @@ class PluginInfo:
     _license: Optional[str]
     _logger: logging.Logger
     _cached_parsed_metadata: Optional[PluginMetaDict]
+
+    # TODO: BWS - This is set by the manager but then never used in core code
+    hotchangeable: bool
 
     """
     The :class:`PluginInfo` class wraps all available information about a registered plugin.
@@ -457,9 +481,7 @@ class PluginInfo:
     def validate(
         self,
         phase: str,
-        additional_validators: Optional[
-            Iterable[Callable[[str, "PluginInfo"], bool]]
-        ] = None,
+        additional_validators: Optional[Iterable[PluginValidator]] = None,
     ) -> bool:
         """
         Validates the plugin for various validation phases.
@@ -574,7 +596,7 @@ class PluginInfo:
             return None
         return self.hooks[hook]
 
-    def get_implementation(self, *types: type["Plugin"]) -> Optional[object]:
+    def get_implementation(self, *types: type["Plugin"]) -> Optional["Plugin"]:
         """
         Arguments:
             types (list): List of :class:`Plugin` sub classes the implementation needs to implement.
@@ -750,7 +772,7 @@ class PluginInfo:
         )
 
     @property
-    def implementation(self) -> Optional[object]:
+    def implementation(self) -> Optional["Plugin"]:
         """
         Implementation provided by the plugin. Will be taken from the implementation attribute of the plugin module
         as defined in :attr:`attr_implementation` if available, otherwise None is returned.
@@ -933,6 +955,24 @@ class PluginInfo:
         return self.blocklisted
 
 
+PluginBlockSpecified: TypeAlias = Union[str, tuple[str, SpecifierSet]]
+PluginBlockListSpecified: TypeAlias = list[PluginBlockSpecified]
+PluginFolders: TypeAlias = list[Union[str, tuple[str, bool], tuple[str, str, bool]]]
+
+
+class ClientProtocol(Protocol):
+    def __call__(
+        self,
+        plugin: str,
+        data: Any,
+        permissions: Optional[list[OctoPrintPermission]] = None,
+    ) -> None: ...
+
+
+class PluginInitMethod(Protocol):
+    def __call__(self, identifier: str, plugin: "Plugin") -> None: ...
+
+
 class PluginManager:
     """
     The :class:`PluginManager` is the central component for finding, loading and accessing plugins provided to the
@@ -941,25 +981,54 @@ class PluginManager:
     It is able to discover plugins both through possible file system locations as well as customizable entry points.
     """
 
+    plugin_folders: PluginFolders
+    plugin_bases: list[type]
+    plugin_entry_points: list[str]
+    plugin_disabled_list: list[str]
+    plugin_sorting_order: dict[str, dict[str, int]]
+    plugin_blocklist: PluginBlockListSpecified
+    plugin_restart_needing_hooks: Optional[list[str]]
+    plugin_obsolete_hooks: Optional[list[str]]
+    plugin_validators: Optional[list[PluginValidator]]
+    logging_prefix: str
+    compatibility_ignored_list: list[str]
+    plugin_considered_bundled: list[str]
+    plugin_flags: dict[str, list[str]]
+    enabled_plugins: dict[str, PluginInfo]
+    disabled_plugins: dict[str, PluginInfo]
+    plugin_implementations: dict[str, "Plugin"]
+    plugin_implementations_by_type: dict[type, list[tuple[str, "Plugin"]]]
+    _plugin_hooks: dict[str, list[tuple[int, str, Callable[..., Any]]]]
+    _plugin_apikeys_mutex: threading.RLock
+    _plugin_apikeys: dict[str, tuple[str, int]]
+    implementation_injects: dict[str, Any]
+    implementation_inject_factories: list[Callable[[str, "Plugin"], dict[str, Any]]]
+    implementation_pre_inits: list[PluginInitMethod]
+    implementation_post_inits: list[PluginInitMethod]
+
+    registered_clients: list[ClientProtocol]
+    marked_plugins: dict[str, list[str]]
+    _python_install_dir: str
+
     plugin_timings_logtarget = "PLUGIN_TIMINGS"
     plugin_timings_message = "{func} - {timing:05.2f}ms"
     default_order = 1000
 
     def __init__(
         self,
-        plugin_folders,
-        plugin_bases,
-        plugin_entry_points,
-        logging_prefix=None,
-        plugin_disabled_list=None,
-        plugin_sorting_order=None,
-        plugin_blocklist=None,
-        plugin_restart_needing_hooks=None,
-        plugin_obsolete_hooks=None,
-        plugin_considered_bundled=None,
-        plugin_flags=None,
-        plugin_validators=None,
-        compatibility_ignored_list=None,
+        plugin_folders: Optional[PluginFolders] = None,
+        plugin_bases: Optional[list[type]] = None,
+        plugin_entry_points: Optional[list[str]] = None,
+        logging_prefix: Optional[str] = None,
+        plugin_disabled_list: Optional[list[str]] = None,
+        plugin_sorting_order: Optional[dict[str, dict[str, int]]] = None,
+        plugin_blocklist: Optional[list[Union[str, list[str]]]] = None,
+        plugin_restart_needing_hooks: Optional[list[str]] = None,
+        plugin_obsolete_hooks: Optional[list[str]] = None,
+        plugin_considered_bundled: Optional[list[str]] = None,
+        plugin_flags: Optional[dict[str, list[str]]] = None,
+        plugin_validators: Optional[list[PluginValidator]] = None,
+        compatibility_ignored_list: Optional[list[str]] = None,
     ):
         self.logger = logging.getLogger(__name__)
 
@@ -984,7 +1053,7 @@ class PluginManager:
         if plugin_flags is None:
             plugin_flags = {}
 
-        processed_blocklist = []
+        processed_blocklist: PluginBlockListSpecified = []
         for entry in plugin_blocklist:
             if isinstance(entry, (tuple, list)):
                 key, version = entry
@@ -1036,15 +1105,15 @@ class PluginManager:
         self.on_plugins_loaded = lambda *args, **kwargs: None
         self.on_plugins_enabled = lambda *args, **kwargs: None
 
-        self.registered_clients = []
+        self.registered_clients = list[ClientProtocol]()
 
         self.marked_plugins = defaultdict(list)
 
-        self._python_install_dir = None
+        # self._python_install_dir = None
         self._python_virtual_env = False
         self._detect_python_environment()
 
-    def _detect_python_environment(self):
+    def _detect_python_environment(self) -> None:
         import sys
         import sysconfig
 
@@ -1056,17 +1125,17 @@ class PluginManager:
         )
 
     @property
-    def plugins(self):
+    def plugins(self) -> dict[str, PluginInfo]:
         """
         Returns:
-                (list) list of enabled and disabled registered plugins
+                dictionary of enabled and disabled registered plugins
         """
         plugins = dict(self.enabled_plugins)
         plugins.update(self.disabled_plugins)
         return plugins
 
     @property
-    def plugin_hooks(self):
+    def plugin_hooks(self) -> dict[str, list[tuple[str, Callable[..., Any]]]]:
         """
         Returns:
                 (dict) dictionary of registered hooks and their handlers
@@ -1076,7 +1145,30 @@ class PluginManager:
             for key, value in self._plugin_hooks.items()
         }
 
-    def find_plugins(self, existing=None, ignore_uninstalled=True, incl_all_found=False):
+    @overload
+    def find_plugins(
+        self,
+        existing: Optional[dict[str, PluginInfo]] = None,
+        ignore_uninstalled: bool = True,
+        incl_all_found: Literal[True] = ...,
+    ) -> tuple[OrderedDict[str, PluginInfo], list[str]]: ...
+
+    @overload
+    def find_plugins(
+        self,
+        existing: Optional[dict[str, PluginInfo]] = None,
+        ignore_uninstalled: bool = True,
+        incl_all_found: Literal[False] = False,
+    ) -> OrderedDict[str, PluginInfo]: ...
+
+    def find_plugins(
+        self,
+        existing: Optional[dict[str, PluginInfo]] = None,
+        ignore_uninstalled: bool = True,
+        incl_all_found: bool = False,
+    ) -> Union[
+        tuple[OrderedDict[str, PluginInfo], list[str]], OrderedDict[str, PluginInfo]
+    ]:
         added, found = self._find_plugins(
             existing=existing, ignore_uninstalled=ignore_uninstalled
         )
@@ -1085,12 +1177,16 @@ class PluginManager:
         else:
             return added
 
-    def _find_plugins(self, existing=None, ignore_uninstalled=True):
+    def _find_plugins(
+        self,
+        existing: Optional[dict[str, PluginInfo]] = None,
+        ignore_uninstalled: bool = True,
+    ) -> tuple[OrderedDict[str, PluginInfo], list[str]]:
         if existing is None:
             existing = dict(self.plugins)
 
-        result_added = OrderedDict()
-        result_found = []
+        result_added = OrderedDict[str, PluginInfo]()
+        result_found = list[str]()
 
         if self.plugin_folders:
             try:
@@ -1119,9 +1215,14 @@ class PluginManager:
 
         return result_added, result_found
 
-    def _find_plugins_from_folders(self, folders, existing, ignored_uninstalled=True):
-        added = OrderedDict()
-        found = []
+    def _find_plugins_from_folders(
+        self,
+        folders: PluginFolders,
+        existing: dict[str, PluginInfo],
+        ignored_uninstalled: bool = True,
+    ) -> tuple[OrderedDict[str, PluginInfo], list[str]]:
+        added = OrderedDict[str, PluginInfo]()
+        found = list[str]()
 
         for folder in folders:
             try:
@@ -1209,9 +1310,14 @@ class PluginManager:
 
         return added, found
 
-    def _find_plugins_from_entry_points(self, groups, existing, ignore_uninstalled=True):
-        added = OrderedDict()
-        found = []
+    def _find_plugins_from_entry_points(
+        self,
+        groups: list[str],
+        existing: dict[str, PluginInfo],
+        ignore_uninstalled: bool = True,
+    ) -> tuple[OrderedDict[str, PluginInfo], list[str]]:
+        added = OrderedDict[str, PluginInfo]()
+        found = list[str]()
 
         if not isinstance(groups, (list, tuple)):
             groups = [groups]
@@ -1259,7 +1365,17 @@ class PluginManager:
                         package_name = dist.metadata["Name"]
                         version = dist.metadata["Version"]
 
-                        kwargs = {
+                        class ImportPluginFromModuleKwargs(TypedDict, total=False):
+                            name: str
+                            module_name: Optional[str]
+                            version: Optional[str]
+                            bundled: bool
+                            summary: Optional[str]
+                            author: Optional[str]
+                            url: Optional[str]
+                            license: Optional[str]
+
+                        kwargs: ImportPluginFromModuleKwargs = {
                             "name": package_name,
                             "module_name": module_name,
                             "version": version,
@@ -1326,17 +1442,17 @@ class PluginManager:
 
     def _import_plugin_from_module(
         self,
-        key,
-        folder=None,
-        module_name=None,
-        name=None,
-        version=None,
-        summary=None,
-        author=None,
-        url=None,
-        license=None,
-        bundled=False,
-    ):
+        key: str,
+        folder: Optional[str] = None,
+        module_name: Optional[str] = None,
+        name: Optional[str] = None,
+        version: Optional[str] = None,
+        summary: Optional[str] = None,
+        author: Optional[str] = None,
+        url: Optional[str] = None,
+        license: Optional[str] = None,
+        bundled: bool = False,
+    ) -> Optional[PluginInfo]:
         if module_name is None:
             module_name = key
 
@@ -1372,6 +1488,7 @@ class PluginManager:
             license=license,
         )
         plugin.bundled = bundled
+        # TODO: BWS - initialised as dict but defaulting to list
         plugin.flags = self.plugin_flags.get(key, [])
 
         if self._is_plugin_disabled(key):
@@ -1423,18 +1540,18 @@ class PluginManager:
 
     def _import_plugin(
         self,
-        key,
-        spec,
-        name=None,
+        key: str,
+        spec: ModuleSpec,
+        name: Optional[str] = None,
         location: Optional[str] = None,
-        version=None,
-        summary=None,
-        author=None,
-        url=None,
-        license=None,
-        bundled=False,
-        parsed_metadata=None,
-    ):
+        version: Optional[str] = None,
+        summary: Optional[str] = None,
+        author: Optional[str] = None,
+        url: Optional[str] = None,
+        license: Optional[str] = None,
+        bundled: bool = False,
+        parsed_metadata: Optional[PluginMetaDict] = None,
+    ) -> Optional[PluginInfo]:
         try:
             module = _load_module(spec)
 
@@ -1467,21 +1584,21 @@ class PluginManager:
             )
             return None
 
-    def _is_plugin_disabled(self, key):
+    def _is_plugin_disabled(self, key: str) -> bool:
         return key in self.plugin_disabled_list or key.endswith("disabled")
 
-    def _is_plugin_blocklisted(self, key):
+    def _is_plugin_blocklisted(self, key: str) -> bool:
         return key in self.plugin_blocklist
 
-    def _is_plugin_incompatible(self, key, plugin):
+    def _is_plugin_incompatible(self, key: str, plugin: PluginInfo) -> bool:
         return (
             not plugin.bundled
             and not is_python_compatible(plugin.pythoncompat)
             and key not in self.compatibility_ignored_list
         )
 
-    def _is_plugin_version_blocklisted(self, key, version):
-        def matches_plugin(entry):
+    def _is_plugin_version_blocklisted(self, key: str, version: str) -> bool:
+        def matches_plugin(entry: PluginBlockSpecified) -> bool:
             if isinstance(entry, (tuple, list)) and len(entry) == 2:
                 entry_key, entry_version = entry
                 return entry_key == key and version in entry_version
@@ -1490,8 +1607,11 @@ class PluginManager:
         return any(map(matches_plugin, self.plugin_blocklist))
 
     def reload_plugins(
-        self, startup=False, initialize_implementations=True, force_reload=None
-    ):
+        self,
+        startup: bool = False,
+        initialize_implementations: bool = True,
+        force_reload: Optional[list[str]] = None,
+    ) -> None:
         """
         Reloads plugins, detecting newly added ones in the process.
 
@@ -1604,7 +1724,7 @@ class PluginManager:
                 )
             )
 
-    def mark_plugin(self, name, **flags):
+    def mark_plugin(self, name: str, **flags: dict[str, str]) -> None:
         """
         Mark plugin ``name`` with an arbitrary number of flags.
 
@@ -1624,7 +1744,7 @@ class PluginManager:
             elif not value and name in self.marked_plugins[key]:
                 self.marked_plugins[key].remove(name)
 
-    def is_plugin_marked(self, name, flag):
+    def is_plugin_marked(self, name: str, flag: str) -> bool:
         """
         Checks whether a plugin has been marked with a certain flag.
 
@@ -1641,8 +1761,12 @@ class PluginManager:
         return name in self.marked_plugins[flag]
 
     def load_plugin(
-        self, name, plugin=None, startup=False, initialize_implementation=True
-    ):
+        self,
+        name: str,
+        plugin: Optional[PluginInfo] = None,
+        startup: bool = False,
+        initialize_implementation: bool = True,
+    ) -> None:
         if name not in self.plugins:
             self.logger.warning(f"Trying to load an unknown plugin {name}")
             return
@@ -1667,7 +1791,7 @@ class PluginManager:
         except Exception:
             self.logger.exception("There was an error loading plugin %s" % name)
 
-    def unload_plugin(self, name):
+    def unload_plugin(self, name: str) -> None:
         if name not in self.plugins:
             self.logger.warning(f"Trying to unload unknown plugin {name}")
             return
@@ -1702,8 +1826,12 @@ class PluginManager:
                 self.disabled_plugins[name] = plugin
 
     def enable_plugin(
-        self, name, plugin=None, initialize_implementation=True, startup=False
-    ):
+        self,
+        name: str,
+        plugin: Optional[PluginInfo] = None,
+        initialize_implementation: bool = True,
+        startup: bool = False,
+    ) -> Optional[bool]:
         """Enables a plugin"""
         if name not in self.disabled_plugins:
             self.logger.warning(
@@ -1753,7 +1881,9 @@ class PluginManager:
 
         return True
 
-    def disable_plugin(self, name, plugin=None):
+    def disable_plugin(
+        self, name: str, plugin: Optional[PluginInfo] = None
+    ) -> Optional[bool]:
         """Disables a plugin"""
         if name not in self.enabled_plugins:
             self.logger.warning(
@@ -1789,7 +1919,7 @@ class PluginManager:
 
         return True
 
-    def _activate_plugin(self, name, plugin):
+    def _activate_plugin(self, name: str, plugin: PluginInfo) -> None:
         plugin.hotchangeable = self.is_restart_needing_plugin(plugin)
 
         # evaluate registered hooks
@@ -1842,7 +1972,7 @@ class PluginManager:
             self.plugin_implementations[name] = plugin.implementation
             plugin.implementation.__timing_wrapped = True
 
-    def _deactivate_plugin(self, name, plugin):
+    def _deactivate_plugin(self, name: str, plugin: PluginInfo) -> None:
         for hook, definition in plugin.hooks.items():
             try:
                 callback, order = self._get_callback_and_order(definition)
@@ -1880,7 +2010,7 @@ class PluginManager:
                     # that's ok, the plugin was just not registered for the type
                     pass
 
-    def is_restart_needing_plugin(self, plugin):
+    def is_restart_needing_plugin(self, plugin: PluginInfo) -> bool:
         """Checks whether the plugin needs a restart on changes"""
         return (
             plugin.needs_restart
@@ -1888,28 +2018,28 @@ class PluginManager:
             or self.has_restart_needing_hooks(plugin)
         )
 
-    def has_restart_needing_implementation(self, plugin):
+    def has_restart_needing_implementation(self, plugin: PluginInfo) -> bool:
         """Checks whether the plugin's implementation needs a restart on changes"""
         return self.has_any_of_mixins(plugin, RestartNeedingPlugin)
 
-    def has_restart_needing_hooks(self, plugin):
+    def has_restart_needing_hooks(self, plugin: PluginInfo) -> bool:
         """Checks whether the plugin has any hooks that need a restart on changes"""
         return self.has_any_of_hooks(plugin, self.plugin_restart_needing_hooks)
 
-    def has_obsolete_hooks(self, plugin):
+    def has_obsolete_hooks(self, plugin: PluginInfo) -> bool:
         """Checks whether the plugin uses any obsolete hooks"""
         return self.has_any_of_hooks(plugin, self.plugin_obsolete_hooks)
 
-    def is_restart_needing_hook(self, hook):
+    def is_restart_needing_hook(self, hook: str) -> bool:
         """Checks whether a hook needs a restart on changes"""
         return self.hook_matches_hooks(hook, self.plugin_restart_needing_hooks)
 
-    def is_obsolete_hook(self, hook):
+    def is_obsolete_hook(self, hook: str) -> bool:
         """Checks whether a hook is obsolete"""
         return self.hook_matches_hooks(hook, self.plugin_obsolete_hooks)
 
     @staticmethod
-    def has_any_of_hooks(plugin, *hooks):
+    def has_any_of_hooks(plugin: PluginInfo, *hooks: Union[str, Sequence[str]]) -> bool:
         """
         Tests if the ``plugin`` contains any of the provided ``hooks``.
 
@@ -1926,10 +2056,11 @@ class PluginManager:
 
         if hooks and len(hooks) == 1 and isinstance(hooks[0], (list, tuple)):
             hooks = hooks[0]
-
+        # TODO: BWS - reuse of parameter hooks confusing type system. Suggest normalising into a new variable
         hooks = list(filter(lambda hook: hook is not None, hooks))
         if not hooks:
             return False
+        # TODO: BWS - guard clause could be moved to top of function
         if not plugin or not plugin.hooks:
             return False
 
@@ -1940,7 +2071,9 @@ class PluginManager:
         )
 
     @staticmethod
-    def hook_matches_hooks(hook, *hooks):
+    def hook_matches_hooks(
+        hook: str, *hooks: Optional[Union[str, Sequence[Optional[str]]]]
+    ) -> bool:
         """
         Tests if ``hook`` matches any of the provided ``hooks`` to test for.
 
@@ -1971,7 +2104,9 @@ class PluginManager:
         return any(fnmatch.fnmatch(hook, h) for h in hooks)
 
     @staticmethod
-    def mixins_matching_bases(klass, *bases):
+    def mixins_matching_bases(
+        klass: type["Plugin"], *bases: type["Plugin"]
+    ) -> set[type["Plugin"]]:
         result = set()
         for c in inspect.getmro(klass):
             if c == klass or c in bases:
@@ -1982,7 +2117,10 @@ class PluginManager:
         return result
 
     @staticmethod
-    def has_any_of_mixins(plugin, *mixins):
+    def has_any_of_mixins(
+        plugin: PluginInfo,
+        *mixins: Union[type["Plugin"], Sequence[type["Plugin"]]],
+    ) -> bool:
         """
         Tests if the ``plugin`` has an implementation implementing any
         of the provided ``mixins``.
@@ -1996,24 +2134,28 @@ class PluginManager:
                         provided mixins, False otherwise.
         """
 
+        # TODO: BWS - it might be worth separating out the use of the passed in mixins and those that have been normalised.
         if mixins and len(mixins) == 1 and isinstance(mixins[0], (list, tuple)):
             mixins = mixins[0]
 
-        mixins = list(filter(lambda mixin: mixin is not None, mixins))
-        if not mixins:
+        mixins_list = list(filter(lambda mixin: mixin is not None, mixins))
+        if not mixins_list:
             return False
+        # TODO: BWS - should this escape clause be the moved to the top of the function?
         if not plugin or not plugin.implementation:
             return False
 
-        return isinstance(plugin.implementation, tuple(mixins))
+        return isinstance(plugin.implementation, tuple(mixins_list))
 
     def initialize_implementations(
         self,
-        additional_injects=None,
-        additional_inject_factories=None,
-        additional_pre_inits=None,
-        additional_post_inits=None,
-    ):
+        additional_injects: Optional[dict[str, Any]] = None,
+        additional_inject_factories: Optional[
+            list[Callable[[str, "Plugin"], Optional[dict[str, Any]]]]
+        ] = None,
+        additional_pre_inits: Optional[list[PluginInitMethod]] = None,
+        additional_post_inits: Optional[list[PluginInitMethod]] = None,
+    ) -> None:
         for name, plugin in self.enabled_plugins.items():
             self.initialize_implementation_of_plugin(
                 name,
@@ -2032,13 +2174,15 @@ class PluginManager:
 
     def initialize_implementation_of_plugin(
         self,
-        name,
-        plugin,
-        additional_injects=None,
-        additional_inject_factories=None,
-        additional_pre_inits=None,
-        additional_post_inits=None,
-    ):
+        name: str,
+        plugin: PluginInfo,
+        additional_injects: Optional[dict[str, Any]] = None,
+        additional_inject_factories: Optional[
+            list[Callable[[str, "Plugin"], Optional[dict[str, Any]]]]
+        ] = None,
+        additional_pre_inits: Optional[list[PluginInitMethod]] = None,
+        additional_post_inits: Optional[list[PluginInitMethod]] = None,
+    ) -> Optional[bool]:
         if plugin.implementation is None:
             return
 
@@ -2054,14 +2198,16 @@ class PluginManager:
 
     def initialize_implementation(
         self,
-        name,
-        plugin,
-        implementation,
-        additional_injects=None,
-        additional_inject_factories=None,
-        additional_pre_inits=None,
-        additional_post_inits=None,
-    ):
+        name: str,
+        plugin: PluginInfo,
+        implementation: "Plugin",
+        additional_injects: Optional[dict[str, Any]] = None,
+        additional_inject_factories: Optional[
+            list[Callable[[str, "Plugin"], Optional[dict[str, Any]]]]
+        ] = None,
+        additional_pre_inits: Optional[list[PluginInitMethod]] = None,
+        additional_post_inits: Optional[list[PluginInitMethod]] = None,
+    ) -> bool:
         if additional_injects is None:
             additional_injects = {}
         if additional_inject_factories is None:
@@ -2144,19 +2290,20 @@ class PluginManager:
 
     def log_all_plugins(
         self,
-        show_bundled=True,
-        bundled_str=(" (bundled)", ""),
-        show_location=True,
-        location_str=" = {location}",
-        show_enabled=True,
-        enabled_str=(" ", "!", "#", "*"),
-        only_to_handler=None,
-    ):
+        show_bundled: bool = True,
+        bundled_str: tuple[str, str] = (" (bundled)", ""),
+        show_location: bool = True,
+        location_str: str = " = {location}",
+        show_enabled: bool = True,
+        enabled_str: tuple[str, str, str, str] = (" ", "!", "#", "*"),
+        only_to_handler: Optional[logging.Handler] = None,
+    ) -> None:
         all_plugins = list(self.enabled_plugins.values()) + list(
             self.disabled_plugins.values()
         )
 
-        def _log(message, level=logging.INFO):
+        # TODO: BWS - consider creating enum for logging levels
+        def _log(message: str, level: int = logging.INFO) -> None:
             if only_to_handler is not None:
                 import octoprint.logging
 
@@ -2206,7 +2353,9 @@ class PluginManager:
                 )
             )
 
-    def get_plugin(self, identifier, require_enabled=True):
+    def get_plugin(
+        self, identifier: str, require_enabled: bool = True
+    ) -> Optional[ModuleType]:
         """
         Retrieves the module of the plugin identified by ``identifier``. If the plugin is not registered or disabled and
         ``required_enabled`` is True (the default) None will be returned.
@@ -2225,7 +2374,9 @@ class PluginManager:
             return plugin_info.instance
         return None
 
-    def get_plugin_info(self, identifier, require_enabled=True):
+    def get_plugin_info(
+        self, identifier: str, require_enabled: bool = True
+    ) -> Optional["PluginInfo"]:
         """
         Retrieves the :class:`PluginInfo` instance identified by ``identifier``. If the plugin is not registered or
         disabled and ``required_enabled`` is True (the default) None will be returned.
@@ -2246,7 +2397,7 @@ class PluginManager:
 
         return None
 
-    def get_hooks(self, hook):
+    def get_hooks(self, hook: str) -> dict[str, Callable[..., Any]]:
         """
         Retrieves all registered handlers for the specified hook.
 
@@ -2269,7 +2420,9 @@ class PluginManager:
             )(h[1])
         return result
 
-    def get_implementations(self, *types, **kwargs):
+    def get_implementations(
+        self, *types: type["Plugin"], **kwargs: Any
+    ) -> list[type["Plugin"]]:
         """
         Get all mixin implementations that implement *all* of the provided ``types``.
 
@@ -2294,7 +2447,7 @@ class PluginManager:
         if result is None:
             return []
 
-        def sort_func(impl):
+        def sort_func(impl: list[type["Plugin"]]) -> tuple[int, bool, str]:
             sorting_value = None
             if sorting_context is not None and isinstance(impl[1], SortablePlugin):
                 try:
@@ -2334,7 +2487,9 @@ class PluginManager:
 
         return [impl[1] for impl in sorted(result, key=sort_func)]
 
-    def get_filtered_implementations(self, f, *types, **kwargs):
+    def get_filtered_implementations(
+        self, f: Callable[[type["Plugin"]], bool], *types: type["Plugin"], **kwargs: Any
+    ) -> list[type["Plugin"]]:
         """
         Get all mixin implementations that implement *all* of the provided ``types`` and match the provided filter `f`.
 
@@ -2352,7 +2507,9 @@ class PluginManager:
         )
         return list(filter(f, implementations))
 
-    def get_helpers(self, name, *helpers):
+    def get_helpers(
+        self, name: str, *helpers: str
+    ) -> Optional[dict[str, Callable[..., Any]]]:
         """
         Retrieves the named ``helpers`` for the plugin with identifier ``name``.
 
@@ -2378,7 +2535,10 @@ class PluginManager:
         else:
             return all_helpers
 
-    def register_message_receiver(self, client):
+    def register_message_receiver(
+        self,
+        client: ClientProtocol,
+    ) -> None:
         """
         Registers a ``client`` for receiving plugin messages. The ``client`` needs to be a callable accepting two
         input arguments, ``plugin`` (the sending plugin's identifier) and ``data`` (the message itself), and one
@@ -2389,7 +2549,7 @@ class PluginManager:
             return
         self.registered_clients.append(client)
 
-    def unregister_message_receiver(self, client):
+    def unregister_message_receiver(self, client: ClientProtocol) -> None:
         """
         Unregisters a ``client`` for receiving plugin messages.
         """
@@ -2400,7 +2560,12 @@ class PluginManager:
             # not registered
             pass
 
-    def send_plugin_message(self, plugin, data, permissions=None):
+    def send_plugin_message(
+        self,
+        plugin: str,
+        data: Any,
+        permissions: Optional[list[OctoPrintPermission]] = None,
+    ) -> None:
         """
         Sends ``data`` in the name of ``plugin`` to all currently registered message receivers by invoking them
         with the three arguments.
@@ -2417,7 +2582,12 @@ class PluginManager:
             except Exception:
                 self.logger.exception("Exception while sending plugin data to client")
 
-    def generate_plugin_apikey(self, plugin, uses=1):
+    def generate_plugin_apikey(self, plugin: str, uses: int = 1) -> str:
+        """
+        Arguments:
+            plugin: The plugin identifier string.
+            uses: How many uses the key is valid for.
+        """
         from octoprint.util import generate_api_key
 
         apikey = generate_api_key()
@@ -2425,7 +2595,7 @@ class PluginManager:
             self._plugin_apikeys[apikey] = (plugin, uses)
         return apikey
 
-    def resolve_plugin_apikey(self, apikey):
+    def resolve_plugin_apikey(self, apikey: str) -> Optional[str]:
         try:
             with self._plugin_apikeys_mutex:
                 plugin, uses = self._plugin_apikeys.pop(apikey)
@@ -2436,13 +2606,15 @@ class PluginManager:
         except KeyError:
             return None
 
-    def _sort_hooks(self, hook):
+    def _sort_hooks(self, hook: str) -> None:
         self._plugin_hooks[hook] = sorted(
             self._plugin_hooks[hook],
             key=lambda x: (sv(x[0]), sv(x[1]), sv(x[2])),
         )
 
-    def _get_callback_and_order(self, hook):
+    def _get_callback_and_order(
+        self, hook: Union[Callable[..., Any], tuple[Callable[..., Any], int]]
+    ) -> tuple[Callable[..., Any], Optional[int]]:
         if callable(hook):
             return hook, None
 
@@ -2488,7 +2660,9 @@ def is_sub_path_of(path: str, parent: str) -> bool:
     return not (rel_path == os.pardir or rel_path.startswith(os.pardir + os.sep))
 
 
-def is_editable_install(install_dir, package, module, location):
+def is_editable_install(
+    install_dir: str, package: str, module: str, location: str
+) -> bool:
     package_link = os.path.join(install_dir, f"{package}.egg-link")
     if os.path.isfile(package_link):
         expected_target = os.path.normcase(os.path.realpath(location))
@@ -2541,26 +2715,26 @@ class Plugin:
        initialization of the implementation.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._identifier = None
         self._plugin_name = None
         self._plugin_version = None
         self._basefolder = None
         self._logger = None
 
-    def initialize(self):
+    def initialize(self) -> None:
         """
         Called by the plugin core after performing all injections. Override this to initialize your implementation.
         """
         pass
 
-    def on_plugin_enabled(self):
+    def on_plugin_enabled(self) -> None:
         """
         Called by the plugin core when the plugin was enabled. Override this to react to the event.
         """
         pass
 
-    def on_plugin_disabled(self):
+    def on_plugin_disabled(self) -> None:
         """
         Called by the plugin core when the plugin was disabled. Override this to react to the event.
         """
@@ -2578,7 +2752,7 @@ class SortablePlugin(Plugin):
     Mixin for plugin types that are sortable.
     """
 
-    def get_sorting_key(self, context=None):
+    def get_sorting_key(self, context: Optional[str] = None) -> Optional[int]:
         """
         Returns the sorting key to use for the implementation in the specified ``context``.
 
@@ -2601,40 +2775,40 @@ class SortablePlugin(Plugin):
 
 
 class PluginNeedsRestart(Exception):
-    def __init__(self, name):
+    def __init__(self, name: str):
         Exception.__init__(self)
         self.name = name
         self.message = f"Plugin {name} cannot be enabled or disabled after system startup"
 
 
 class PluginLifecycleException(Exception):
-    def __init__(self, name, reason, message):
+    def __init__(self, name: str, reason: str, message: str):
         Exception.__init__(self)
         self.name = name
         self.reason = reason
 
         self.message = message.format(**locals())
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.message
 
 
 class PluginCantInitialize(PluginLifecycleException):
-    def __init__(self, name, reason):
+    def __init__(self, name: str, reason: str):
         PluginLifecycleException.__init__(
             self, name, reason, "Plugin {name} cannot be initialized: {reason}"
         )
 
 
 class PluginCantEnable(PluginLifecycleException):
-    def __init__(self, name, reason):
+    def __init__(self, name: str, reason: str):
         PluginLifecycleException.__init__(
             self, name, reason, "Plugin {name} cannot be enabled: {reason}"
         )
 
 
 class PluginCantDisable(PluginLifecycleException):
-    def __init__(self, name, reason):
+    def __init__(self, name: str, reason: str):
         PluginLifecycleException.__init__(
             self, name, reason, "Plugin {name} cannot be disabled: {reason}"
         )

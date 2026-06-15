@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, MutableMapping, Set
 from functools import wraps
 from glob import escape as glob_escape  # noqa: F401
 from time import monotonic as monotonic_time  # noqa: F401
-from typing import IO, Any, Optional, ParamSpec, Protocol, TypeVar, Union
+from typing import IO, Any, Optional, ParamSpec, Protocol, TypeVar, Union, overload
 
 from frozendict import frozendict
 
@@ -97,7 +97,19 @@ def to_unicode(
         return s_or_u
 
 
-def sortable_value(value, default_value: Any = ""):
+T = TypeVar("T")
+D = TypeVar("D")
+
+
+@overload
+def sortable_value(value: Optional[T], default_value: D) -> Union[T, D]: ...
+
+
+@overload
+def sortable_value(value: Optional[T]) -> Union[T, str]: ...
+
+
+def sortable_value(value: Any, default_value: Any = "") -> Any:
     if value is None:
         return default_value
     return value
@@ -1669,7 +1681,7 @@ def count(gen):
     return n
 
 
-def fqfn(f):
+def fqfn(f: Callable[..., Any]) -> str:
     if hasattr(f, "__self__"):
         # bound method
         return "{}.{}.{}".format(
@@ -1680,14 +1692,14 @@ def fqfn(f):
 
 
 def time_this(
-    logtarget="octoprint.util.timings",
-    expand_logtarget=False,
-    message="{func} took {timing:.2f}ms",
-    incl_func_args=False,
-    log_enter=False,
-    message_enter="Entering {func}...",
-):
-    def decorator(f):
+    logtarget: str = "octoprint.util.timings",
+    expand_logtarget: bool = False,
+    message: str = "{func} took {timing:.2f}ms",
+    incl_func_args: bool = False,
+    log_enter: bool = False,
+    message_enter: str = "Entering {func}...",
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    def decorator(f: Callable[P, R]) -> Callable[P, R]:
         func = fqfn(f)
 
         lt = logtarget
@@ -1697,7 +1709,7 @@ def time_this(
         logger = logging.getLogger(lt)
 
         @wraps(f)
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             data = {"func": func, "func_args": "?", "func_kwargs": "?"}
             if incl_func_args and logger.isEnabledFor(logging.DEBUG):
                 data.update(
@@ -1721,7 +1733,7 @@ def time_this(
     return decorator
 
 
-def generate_api_key():
+def generate_api_key() -> str:
     import secrets
 
     return secrets.token_urlsafe()

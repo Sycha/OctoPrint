@@ -109,7 +109,7 @@ def is_octoprint_compatible(*compatibility_entries, **kwargs):
     return True
 
 
-def get_python_version_string():
+def get_python_version_string() -> str:
     from platform import python_version
 
     version_string = normalize_version(python_version())
@@ -121,7 +121,7 @@ def get_python_version():
     return get_comparable_version(get_python_version_string())
 
 
-def is_python_compatible(compat, **kwargs):
+def is_python_compatible(compat: str, **kwargs) -> bool:
     if not compat:
         return True
 
@@ -215,7 +215,7 @@ def is_prerelease(version):
     return version.is_prerelease
 
 
-def normalize_version(version):
+def normalize_version(version) -> str:
     # Debian has the python version set to 2.7.15+ which is not PEP440 compliant (bug 914072)
     if version.endswith("+"):
         version = version[:-1]
